@@ -1,0 +1,9 @@
+"variable","mean","sd","min","max"
+"happiness_score",5.5527,1.1273,1.364,7.842
+"explained_log_gdp_per_capita",1.2661,0.4649,0,2.209
+"explained_social_support",1.0948,0.3578,0,1.84
+"explained_healthy_life_expectancy",0.5532,0.2302,0,1.238
+"explained_freedom",0.6092,0.2121,0,1.147
+"explained_generosity",0.1477,0.0844,0,0.5698
+"explained_corruption",0.1447,0.1187,0,0.587
+"dystopia_plus_residual",1.7369,0.6575,-0.295,3.482

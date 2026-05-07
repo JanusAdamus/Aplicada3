@@ -1,0 +1,14 @@
+"variable","missing_values","missing_share"
+"year",0,0
+"rank_in_year",0,0
+"country",0,0
+"happiness_score",0,0
+"lower_whisker",1094,0.517
+"upper_whisker",1094,0.517
+"explained_log_gdp_per_capita",1097,0.5184
+"explained_social_support",1097,0.5184
+"explained_healthy_life_expectancy",1100,0.5198
+"explained_freedom",1099,0.5194
+"explained_generosity",1097,0.5184
+"explained_corruption",1098,0.5189
+"dystopia_plus_residual",1103,0.5213

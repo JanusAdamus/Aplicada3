@@ -1,0 +1,248 @@
+---
+title: "PCA, regresion logistica y cumulos sobre el World Happiness Report"
+author: "Janus Adamuz / Codex"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+source("analisis_felicidad.R", local = TRUE)
+
+salidas <- "salidas"
+faltantes <- read.csv(file.path(salidas, "faltantes.csv"))
+observaciones <- read.csv(file.path(salidas, "observaciones_por_anio.csv"))
+descriptivo <- read.csv(file.path(salidas, "resumen_descriptivo.csv"))
+pca_varianza <- read.csv(file.path(salidas, "pca_varianza.csv"))
+pca_cargas <- read.csv(file.path(salidas, "pca_cargas.csv"))
+kmeans_eval <- read.csv(file.path(salidas, "kmeans_evaluacion.csv"))
+kmeans_perfiles <- read.csv(file.path(salidas, "kmeans_perfiles.csv"))
+kmeans_tamanos <- read.csv(file.path(salidas, "kmeans_tamanos.csv"))
+logit_metricas <- read.csv(file.path(salidas, "logistica_metricas.csv"))
+logit_coef <- read.csv(file.path(salidas, "logistica_coeficientes.csv"))
+
+accuracy <- logit_metricas$value[logit_metricas$metric == "accuracy"]
+sensitivity <- logit_metricas$value[logit_metricas$metric == "sensitivity"]
+specificity <- logit_metricas$value[logit_metricas$metric == "specificity"]
+mcfadden <- logit_metricas$value[logit_metricas$metric == "mcfadden_r2"]
+n_logit <- logit_metricas$value[logit_metricas$metric == "n_observations"]
+
+fmt_pct <- function(x) sprintf("%.2f%%", x * 100)
+fmt_num <- function(x, digits = 3) format(round(x, digits), nsmall = digits)
+```
+
+# 1. Introduccion
+
+El objetivo de este reporte es construir tres tecnicas de analisis multivariado en **R** sobre el dataset `world_happiness_report_2005_2025.csv`: un **analisis de componentes principales (PCA)**, una **regresion logistica** y un analisis de **cumulos** mediante `k-means`. El archivo proviene del dataset de Kaggle `elvisbui/world-happiness-report-2005-2025-panel`, descargado con `kagglehub`.
+
+La idea central es responder tres preguntas:
+
+1. Que estructura comun existe entre los componentes que explican el puntaje de felicidad.
+2. Que cambios se asocian con una mejora en la posicion anual de un pais dentro del ranking.
+3. Si es posible segmentar las observaciones pais-anio en grupos con perfiles de bienestar diferenciados.
+
+El reporte se divide en tres partes: descripcion del dataset, explicacion del codigo en R e interpretacion de resultados. El enfoque es aplicado y reproducible, por lo que todas las tablas y graficas se generan desde el script `analisis_felicidad.R`.
+
+# 2. Descripcion del dataset
+
+El archivo contiene **2116 observaciones** y **13 variables**. Cada fila representa un par **pais-anio**. Aunque el nombre del dataset menciona el periodo 2005-2025, el archivo descargado contiene observaciones entre **2011** y **2025**, y ademas no incluye el anio 2013.
+
+```{r tabla-anios}
+knitr::kable(observaciones, caption = "Numero de observaciones por anio")
+```
+
+Las variables principales son:
+
+- `happiness_score`: puntaje general de felicidad.
+- `rank_in_year`: posicion del pais dentro del ranking anual.
+- `explained_log_gdp_per_capita`: contribucion del ingreso per capita.
+- `explained_social_support`: contribucion del apoyo social.
+- `explained_healthy_life_expectancy`: contribucion de la esperanza de vida saludable.
+- `explained_freedom`: contribucion de la libertad para tomar decisiones.
+- `explained_generosity`: contribucion de la generosidad.
+- `explained_corruption`: contribucion asociada a corrupcion o confianza institucional.
+- `dystopia_plus_residual`: componente residual usado en la descomposicion del score.
+
+Un hallazgo importante es la presencia de faltantes. El puntaje de felicidad y el ranking estan completos, pero los componentes explicativos tienen muchos valores perdidos en los primeros anios. En la practica, eso obliga a restringir el analisis multivariado al subconjunto con datos completos.
+
+```{r tabla-faltantes}
+top_faltantes <- faltantes[order(-faltantes$missing_values), ]
+knitr::kable(top_faltantes, caption = "Faltantes por variable")
+```
+
+Solo **1013 observaciones** tienen completos el `happiness_score` y los siete componentes explicativos. Esas observaciones corresponden a los anios **2019-2025**. Esta restriccion es metodologicamente importante por dos motivos. Primero, evita mezclar filas con informacion incompleta. Segundo, deja claro que las conclusiones del PCA, la regresion logistica y los cumulos describen sobre todo la etapa reciente del dataset y no todo el periodo nominal del titulo.
+
+Desde una perspectiva sustantiva, el dataset es interesante porque no solo reporta el puntaje de felicidad, sino una descomposicion del mismo en factores economicos, sociales e institucionales. Eso lo vuelve adecuado para tecnicas exploratorias como PCA y clustering. Al mismo tiempo, exige cuidado para no construir modelos circulares: si una variable respuesta se define directamente a partir del `happiness_score`, y los predictores son precisamente sus componentes, la interpretacion causal se vuelve debil. Ese punto afecto la especificacion de la regresion logistica y se explica en la seccion metodologica.
+
+# 3. Explicacion del codigo en R
+
+## 3.1 Carga y limpieza
+
+El script empieza localizando el CSV en tres rutas posibles: una variable de entorno (`WORLD_HAPPINESS_CSV`), la cache que crea `kagglehub` y el directorio actual. Esto hace que el analisis sea portable y no dependa de editar manualmente la ruta en cada ejecucion.
+
+```{r codigo-carga, eval=FALSE}
+analysis_vars <- c(
+  "explained_log_gdp_per_capita",
+  "explained_social_support",
+  "explained_healthy_life_expectancy",
+  "explained_freedom",
+  "explained_generosity",
+  "explained_corruption",
+  "dystopia_plus_residual"
+)
+
+complete_df <- df[complete.cases(df[, c("happiness_score", analysis_vars)]), ]
+complete_df <- complete_df[order(complete_df$country, complete_df$year), ]
+```
+
+En esta parte se define el conjunto de variables que alimentan los tres modelos y se filtran las filas completas. Tambien se ordena por pais y anio, algo necesario para construir despues los cambios interanuales de la regresion logistica.
+
+## 3.2 PCA
+
+El PCA se ejecuta con `prcomp`, centrando y escalando las variables:
+
+```{r codigo-pca, eval=FALSE}
+pca_model <- prcomp(complete_df[, analysis_vars], center = TRUE, scale. = TRUE)
+```
+
+Este paso convierte las siete variables originales en nuevas dimensiones ortogonales. Estandarizar es indispensable porque todas las variables estan medidas en escalas parecidas, pero no identicas, y el PCA es sensible a diferencias de varianza.
+
+Despues del ajuste, el script guarda dos salidas clave:
+
+- La tabla de varianza explicada por componente.
+- La matriz de cargas o `loadings`, que muestra que peso tiene cada variable original dentro de cada componente.
+
+## 3.3 Regresion logistica
+
+Una primera idea natural seria modelar la probabilidad de pertenecer al grupo de paises con alta felicidad usando los siete componentes como predictores. Sin embargo, eso produce una separacion casi perfecta, porque esos componentes son en buena medida la misma descomposicion del `happiness_score`. En otras palabras, el modelo estaria redescubriendo una identidad contable mas que una relacion estadistica interesante.
+
+Por eso se eligio otra variable respuesta: `rank_up = 1` cuando un pais **mejora** su posicion anual respecto al registro previo del mismo pais, y `rank_up = 0` cuando no mejora. Para construirla se generan diferencias interanuales:
+
+```{r codigo-logit, eval=FALSE}
+for (var_name in c("rank_in_year", analysis_vars)) {
+  previous_value <- c(NA, panel_df[[var_name]][-nrow(panel_df)])
+  previous_value[!same_country] <- NA
+  panel_df[[paste0("d_", var_name)]] <- panel_df[[var_name]] - previous_value
+}
+
+panel_df$rank_up <- ifelse(
+  !is.na(panel_df$d_rank_in_year) & panel_df$d_rank_in_year < 0,
+  1,
+  ifelse(!is.na(panel_df$d_rank_in_year), 0, NA)
+)
+```
+
+Luego se ajusta un modelo `glm(..., family = binomial())` con las diferencias estandarizadas de los siete componentes. Estandarizar aqui ayuda a comparar coeficientes: cada `odds ratio` se interpreta como el cambio asociado a un aumento de una desviacion estandar en la variacion interanual del predictor.
+
+## 3.4 Cumulos con k-means
+
+Para el clustering se usa la matriz de variables explicativas escaladas y se prueba `k = 2` hasta `k = 6`. La calidad de cada solucion se evalua con el **silhouette promedio**, ademas del `total withinss`.
+
+```{r codigo-kmeans, eval=FALSE}
+cluster_eval <- do.call(
+  rbind,
+  lapply(2:6, function(k) {
+    set.seed(123)
+    km <- kmeans(scaled_matrix, centers = k, nstart = 50)
+    sil <- cluster::silhouette(km$cluster, distance_matrix)
+    data.frame(
+      k = k,
+      total_withinss = km$tot.withinss,
+      average_silhouette = mean(sil[, 3])
+    )
+  })
+)
+```
+
+Aunque `k = 2` obtiene el mejor silhouette promedio, en el reporte se conserva **k = 3** porque ofrece una lectura mas util: un grupo de bienestar alto, uno medio y uno bajo. Ese tipo de decision es comun en analisis aplicado; no siempre se elige solo el criterio numerico maximo, sino el equilibrio entre ajuste y capacidad interpretativa.
+
+# 4. Resultados
+
+## 4.1 Analisis de componentes principales
+
+```{r tabla-pca-var}
+knitr::kable(head(pca_varianza, 5), caption = "Varianza explicada por los primeros componentes")
+```
+
+El **primer componente principal** explica `r fmt_pct(pca_varianza$variance_proportion[1])` de la varianza total. Los dos primeros componentes acumulan `r fmt_pct(pca_varianza$cumulative_proportion[2])` y los tres primeros `r fmt_pct(pca_varianza$cumulative_proportion[3])`. Esto indica que la estructura del dataset puede resumirse razonablemente bien con dos o tres dimensiones sinteticas, sin necesidad de trabajar siempre con las siete variables originales.
+
+```{r fig-pca-scree, fig.cap="Grafica de sedimentacion del PCA"}
+knitr::include_graphics(file.path(salidas, "pca_scree.png"))
+```
+
+La lectura de las cargas muestra que el primer componente esta dominado por `explained_log_gdp_per_capita`, `explained_social_support`, `explained_healthy_life_expectancy` y `explained_freedom`. El signo en PCA es arbitrario, por lo que lo importante no es si las cargas salen positivas o negativas, sino su magnitud relativa y su consistencia. En este caso, el primer componente puede interpretarse como un eje de **bienestar estructural**: paises con mejor ingreso, apoyo social, salud y libertad tienden a ubicarse en el mismo extremo del componente.
+
+El segundo componente separa sobre todo a `explained_generosity`, `explained_corruption` y `dystopia_plus_residual`. Conceptualmente, parece capturar una dimension mas institucional y residual, distinta del bloque economico-social del primer componente. Esto sugiere que la felicidad reportada no es un fenomeno unidimensional; existe un nucleo fuerte asociado a condiciones materiales y sociales, pero tambien hay una capa de diferencias institucionales y de percepcion que no se reduce por completo a ingreso o salud.
+
+## 4.2 Regresion logistica
+
+La regresion logistica se estimo con **`r n_logit` transiciones interanuales** de pais. El resultado principal es que el modelo tiene un desempeno razonable para clasificar si un pais mejora o no su posicion relativa:
+
+```{r tabla-logit-metricas}
+knitr::kable(logit_metricas, caption = "Metricas del modelo logit")
+```
+
+La exactitud global es de **`r fmt_pct(accuracy)`**, con sensibilidad de **`r fmt_pct(sensitivity)`** y especificidad de **`r fmt_pct(specificity)`**. El pseudo `R^2` de McFadden es **`r fmt_num(mcfadden, 4)`**, un valor relativamente alto para un modelo logit aplicado a datos observacionales. Esto no debe leerse como causalidad, sino como evidencia de que los cambios en los componentes explicativos se alinean de manera fuerte con las variaciones del ranking anual.
+
+```{r tabla-logit-coef}
+tabla_logit <- subset(logit_coef, term != "(Intercept)")
+tabla_logit <- tabla_logit[order(-tabla_logit$odds_ratio), c("term", "estimate", "p_value", "odds_ratio")]
+knitr::kable(tabla_logit, digits = 4, caption = "Coeficientes y odds ratios del modelo logit")
+```
+
+Los coeficientes son positivos y estadisticamente significativos para todas las diferencias estandarizadas. En terminos interpretativos, un aumento interanual en `dystopia_plus_residual`, apoyo social, ingreso y esperanza de vida saludable incrementa la probabilidad de que un pais suba posiciones en el ranking. El componente residual (`dystopia_plus_residual`) aparece como el mas fuerte. Esto es plausible, porque funciona como una especie de "resto" del bienestar no absorbido por las demas variables y, por tanto, recoge parte importante de la variacion del score.
+
+```{r fig-logit-or, fig.cap="Odds ratios del modelo logit"}
+knitr::include_graphics(file.path(salidas, "logistica_odds_ratios.png"))
+```
+
+Hay que subrayar una limitacion: el ranking anual depende del `happiness_score`, y el `happiness_score` esta a su vez relacionado con estos componentes. Por tanto, el logit no es una prueba causal, sino una herramienta descriptiva para mostrar que los paises mejoran su posicion relativa cuando mejoran en esos determinantes. La conclusion es util, pero debe presentarse como asociacion y no como mecanismo identificado.
+
+## 4.3 Cumulos
+
+La evaluacion de `k-means` fue la siguiente:
+
+```{r tabla-kmeans-eval}
+knitr::kable(kmeans_eval, digits = 4, caption = "Evaluacion de soluciones k-means")
+```
+
+El silhouette promedio mas alto se observa con `k = 2`, pero la diferencia con `k = 3` no es extrema y la solucion con tres grupos es mas expresiva para fines de reporte. Los tres grupos obtenidos tienen los tamanos siguientes:
+
+```{r tabla-kmeans-tam}
+knitr::kable(kmeans_tamanos, caption = "Tamano de cada cumulo")
+```
+
+```{r tabla-kmeans-perfiles}
+knitr::kable(kmeans_perfiles, digits = 3, caption = "Promedios por cumulo")
+```
+
+La lectura de los perfiles permite caracterizar tres segmentos:
+
+- **Bienestar alto**: registra el mayor `happiness_score` promedio (`r fmt_num(kmeans_perfiles$happiness_score[kmeans_perfiles$cluster == "Bienestar alto"], 3)`), junto con niveles altos de PIB per capita, apoyo social, salud, libertad y percepcion institucional favorable.
+- **Bienestar medio**: muestra valores intermedios en casi todos los indicadores. No es un grupo de crisis, pero tampoco alcanza la consistencia estructural del cluster alto.
+- **Bienestar bajo**: concentra las observaciones con menores contribuciones de ingreso, apoyo social, salud y libertad, y por eso presenta el score promedio mas reducido (`r fmt_num(kmeans_perfiles$happiness_score[kmeans_perfiles$cluster == "Bienestar bajo"], 3)`).
+
+```{r fig-clusters, fig.cap="Cumulos observados sobre el plano de los dos primeros componentes"}
+knitr::include_graphics(file.path(salidas, "clusters_pca.png"))
+```
+
+La grafica de los clusters proyectados sobre los dos primeros componentes muestra una separacion apreciable, aunque no perfecta. Eso es coherente con los valores de silhouette: los grupos existen y son interpretables, pero el fenomeno no se organiza en bloques completamente aislados. En ciencias sociales esto es normal; los paises rara vez forman clases totalmente discretas y mas bien tienden a distribuirse a lo largo de gradientes.
+
+# 5. Interpretacion general
+
+Si se integran los tres ejercicios, aparece una historia relativamente coherente. El PCA sugiere que existe una dimension dominante de bienestar estructural asociada a riqueza, apoyo social, salud y libertad. El clustering confirma que, cuando esas variables se observan en conjunto, las observaciones pais-anio se agrupan en perfiles de bienestar alto, medio y bajo. Finalmente, la regresion logistica muestra que las mejoras interanuales en esos componentes suelen acompaniarse de mejores posiciones dentro del ranking.
+
+En otras palabras, el dataset no describe un conjunto caotico de indicadores aislados. Muestra una arquitectura relativamente estable del bienestar subjetivo: las condiciones economicas y sociales avanzan en bloque, se reflejan en el score de felicidad y tambien en la posicion relativa del pais frente a los demas. Aun asi, el hecho de que el segundo componente capture parte de la varianza en generosidad, corrupcion y residual indica que hay una capa menos tangible del bienestar que no se reduce del todo a lo material.
+
+Desde el punto de vista metodologico, la mayor fortaleza del analisis es su coherencia interna: cada tecnica responde a una pregunta distinta y complementaria. La principal debilidad es la disponibilidad desigual de datos por anio. El usuario debe dejar esto muy claro al presentar el trabajo: aunque el dataset se anuncie como panel 2005-2025, las columnas necesarias para estos modelos estan completas solo entre 2019 y 2025. No reconocer esa restriccion debilitaria la validez del reporte.
+
+# 6. Conclusion
+
+El analisis permite sostener tres conclusiones principales. Primero, el comportamiento conjunto de los determinantes de la felicidad puede resumirse en pocas dimensiones latentes, siendo la mas importante un eje de bienestar estructural. Segundo, los cambios favorables en esos determinantes se asocian con mejoras en la posicion anual de los paises dentro del ranking. Tercero, las observaciones pueden segmentarse de manera interpretable en grupos de bienestar bajo, medio y alto.
+
+Como extension natural, el trabajo podria enriquecerse de dos maneras: incorporar variables regionales o geopoliticas para una regresion mas explicativa, y explorar modelos panel con efectos fijos para separar mejor diferencias entre paises de cambios dentro de cada pais. Para una entrega de curso, sin embargo, el flujo actual es suficiente, reproducible y estadisticamente defendible.
